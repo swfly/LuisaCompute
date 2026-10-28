@@ -94,6 +94,11 @@ struct WavefrontCoroSchedulerConfig {
     // changes user-kernel structure and resource pressure. Kept last for
     // positional aggregate source compatibility.
     bool fused_continuation_counts = false;
+    // Aggregate uniform subgroup targets in the standalone incremental
+    // publishers, and reserve selected-gather output slots per subgroup.
+    // Opt-in: queue membership is unchanged, while gather order is unspecified
+    // as with the original atomic append. Requires active-lane warp operations.
+    bool aggregate_queue_atomics = false;
 };
 
 /// Host-observed work executed by one coroutine graph node during the most
@@ -309,6 +314,21 @@ private:
         _shader_structure_hashes.clear();
         _shader_infos.clear();
         auto nc = coro.subroutine_count();
+        auto publish_queue_count = [aggregate = _config.aggregate_queue_atomics](
+                                       const BufferUInt &count, const UInt &token) noexcept {
+            if (aggregate) {
+                $if (warp_active_all_equal(token)) {
+                    auto n = warp_active_count_bits(true);
+                    $if (warp_is_first_active_lane()) {
+                        count.atomic(token).fetch_add(n);
+                    };
+                } $else {
+                    count.atomic(token).fetch_add(1u);
+                };
+            } else {
+                count.atomic(token).fetch_add(1u);
+            }
+        };
         _continuation_count = static_cast<uint>(nc);
         _continuation_block_sizes.assign(
             nc, _config.execution_block_size);
@@ -947,6 +967,7 @@ private:
                  soa = _config.global_memory_soa,
                  compact = _config.frame_buffer_compaction,
                  read_scheduler_token,
+                 publish_queue_count,
                  queue_count = _queue_count](
                     UInt frame_capacity, BufferUInt index,
                     UInt index_offset, BufferUInt count,
@@ -960,7 +981,7 @@ private:
                     auto tok = read_scheduler_token(
                         frame_index, frame_buf, frame_capacity);
                     $if ((tok != 0u) & (tok < queue_count)) {
-                        count.atomic(tok).fetch_add(1u);
+                        publish_queue_count(count, tok);
                     };
                 };
             _publish_generated_count_shader = _compile_shader(
@@ -984,6 +1005,7 @@ private:
                 [frame_buffer, layout = _frame_layout,
                  soa = _config.global_memory_soa,
                  read_scheduler_token,
+                 publish_queue_count,
                  queue_count = _queue_count](
                     UInt frame_capacity, BufferUInt index,
                     UInt index_offset, BufferUInt count,
@@ -998,7 +1020,7 @@ private:
                     auto tok = read_scheduler_token(
                         frame_index, frame_buf, frame_capacity);
                     $if ((tok != 0u) & (tok < queue_count)) {
-                        count.atomic(tok).fetch_add(1u);
+                        publish_queue_count(count, tok);
                     };
                 };
             _publish_resumed_count_shader = _compile_shader(
@@ -1033,6 +1055,7 @@ private:
             Kernel1D gather_selected_kernel =
                 [frame_buffer, layout = _frame_layout,
                  soa = _config.global_memory_soa,
+                 aggregate = _config.aggregate_queue_atomics,
                  read_scheduler_token](
                     UInt frame_capacity, BufferUInt index,
                     BufferUInt write_count, UInt selected, UInt n) noexcept {
@@ -1042,8 +1065,19 @@ private:
                     auto tok = read_scheduler_token(
                         x, frame_buf, frame_capacity);
                     $if(tok == selected) {
-                        auto slot = write_count.atomic(0u).fetch_add(1u);
-                        index.write(slot, x);
+                        if (aggregate) {
+                            UInt base = 0u;
+                            auto n = warp_active_count_bits(true);
+                            auto rank = warp_prefix_count_bits(true);
+                            $if (warp_is_first_active_lane()) {
+                                base = write_count.atomic(0u).fetch_add(n);
+                            };
+                            auto slot = warp_read_first_active_lane(base) + rank;
+                            index.write(slot, x);
+                        } else {
+                            auto slot = write_count.atomic(0u).fetch_add(1u);
+                            index.write(slot, x);
+                        }
                     };
                 };
             _gather_selected_shader = _compile_shader(

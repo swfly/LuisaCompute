@@ -198,6 +198,10 @@ void CUDACodegenLLVMImpl::_dump_module(const std::filesystem::path &path) const 
 
 void CUDACodegenLLVMImpl::_run_optimization_passes(LLVMModulePassManagerCallback callback) noexcept {
 
+    const auto profile_env = std::getenv("LUISA_CUDA_PROFILE_COMPILATION");
+    const auto profile_compile = profile_env != nullptr && std::string_view{profile_env} == "1";
+    Clock optimization_clock;
+
     // add fast-math flags to FPMathOperators
     if (_config.enable_fast_math) {
         for (auto &f : *_llvm_module) {
@@ -260,6 +264,11 @@ void CUDACodegenLLVMImpl::_run_optimization_passes(LLVMModulePassManagerCallback
 
     // primary optimization pass
     do_optimize();
+    if (profile_compile) {
+        LUISA_INFO("CUDA LLVM phase: module='{}' phase=primary_optimization elapsed_ms={:.3f}.",
+                   _llvm_module->getModuleIdentifier(), optimization_clock.toc());
+    }
+    optimization_clock.tic();
 
     // run a second pass if any device function is not inlined
     {
@@ -273,6 +282,10 @@ void CUDACodegenLLVMImpl::_run_optimization_passes(LLVMModulePassManagerCallback
         if (any_not_inlined) {
             LUISA_VERBOSE("Running secondary optimization passes to inline device functions...");
             do_optimize();
+            if (profile_compile) {
+                LUISA_INFO("CUDA LLVM phase: module='{}' phase=secondary_optimization elapsed_ms={:.3f}.",
+                           _llvm_module->getModuleIdentifier(), optimization_clock.toc());
+            }
         }
     }
 }
@@ -404,6 +417,9 @@ luisa::string CUDACodegenLLVMImpl::_generate_ptx() const noexcept {
 }
 
 luisa::string CUDACodegenLLVMImpl::generate(const xir::Module &xir_module) noexcept {
+    const auto profile_env = std::getenv("LUISA_CUDA_PROFILE_COMPILATION");
+    const auto profile_compile = profile_env != nullptr && std::string_view{profile_env} == "1";
+    Clock phase_clock;
     _analyze_ray_tracing_usage(xir_module);
     _llvm_module->setSourceFileName(std::string_view{_config.source_file});
     _llvm_module->setModuleIdentifier(xir_module.name().value_or(""));
@@ -424,6 +440,10 @@ luisa::string CUDACodegenLLVMImpl::generate(const xir::Module &xir_module) noexc
         }
     };
     verify();
+    if (profile_compile) {
+        LUISA_INFO("CUDA LLVM phase: module='{}' phase=translation elapsed_ms={:.3f}.",
+                   _llvm_module->getModuleIdentifier(), phase_clock.toc());
+    }
     if (_rt_analysis.uses_ray_query) {
         // we need to inline all device functions so that ray query extraction can work
         for (auto &&f : *_llvm_module) {
@@ -447,7 +467,13 @@ luisa::string CUDACodegenLLVMImpl::generate(const xir::Module &xir_module) noexc
     if (dump_llvm_ir) {
         _llvm_module->print(llvm::errs(), nullptr, false, true);
     }
-    return _generate_ptx();
+    phase_clock.tic();
+    auto ptx = _generate_ptx();
+    if (profile_compile) {
+        LUISA_INFO("CUDA LLVM phase: module='{}' phase=ptx_emission elapsed_ms={:.3f}.",
+                   _llvm_module->getModuleIdentifier(), phase_clock.toc());
+    }
+    return ptx;
 }
 
 }// namespace luisa::compute::cuda

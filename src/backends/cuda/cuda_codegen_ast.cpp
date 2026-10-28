@@ -1648,9 +1648,19 @@ void CUDACodegenAST::_emit_function(Function f) noexcept {
         }
     }
 
-    // process dependent callables if any
+    // Hash-table iteration follows builder identity, which varies between
+    // processes. Emit dependencies in structural-hash order so equivalent
+    // kernels keep the same source checksum (also the LLVM PTX cache key).
+    luisa::vector<Function> callables;
+    callables.reserve(f.custom_callables().size());
     for (auto &&callable : f.custom_callables()) {
-        _emit_function(callable->function());
+        callables.emplace_back(callable->function());
+    }
+    luisa::sort(callables.begin(), callables.end(), [](auto a, auto b) noexcept {
+        return a.hash() < b.hash();
+    });
+    for (auto callable : callables) {
+        _emit_function(callable);
     }
 
     _indent = 0u;

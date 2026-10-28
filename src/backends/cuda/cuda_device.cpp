@@ -58,13 +58,21 @@ const bool LUISA_XIR_ELIMINATE_EARLY_RETURN = _xir_pass_enabled("LUISA_XIR_ELIMI
 namespace luisa::compute::cuda {
 namespace {
 const bool LUISA_USE_EXPERIMENTAL_LLVM_CODEGEN = [] {
+#ifdef SMARAY_CUDA_LLVM_ONLY
+    return true;
+#else
     if (auto env = getenv("LUISA_EXPERIMENTAL_LLVM_CODEGEN")) {
         return std::string_view{env} == "1";
     }
     return false;
+#endif
 }();
 }
 }// namespace luisa::compute::cuda
+#endif
+
+#if defined(SMARAY_CUDA_LLVM_ONLY) && (!defined(LUISA_COMPUTE_ENABLE_LLVM) || !defined(LUISA_ENABLE_XIR))
+#error "ClightCore requires the LLVM CUDA shader compiler and XIR."
 #endif
 
 namespace luisa::compute::cuda {
@@ -808,6 +816,10 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
                                                        luisa::vector<ShaderDispatchCommand::Argument> bound_arguments,
                                                        luisa::function<luisa::string()> generate_ptx) noexcept {
 
+    Clock compile_clock;
+    const auto profile_env = std::getenv("LUISA_CUDA_PROFILE_COMPILATION");
+    const auto profile_compile = profile_env != nullptr && std::string_view{profile_env} == "1";
+
     // generate a default name if not specified
     auto uses_user_path = !name.empty();
     if (!uses_user_path) {
@@ -835,6 +847,17 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
             name, false, expected_metadata);
     }();
 
+    auto cache_ms = compile_clock.toc();
+    auto cache_hit = !ptx.empty();
+    if (profile_compile) {
+        LUISA_INFO("CUDA shader cache: name='{}' checksum={:016x} hit={} lookup_ms={:.3f}.",
+                   name, expected_metadata.checksum, cache_hit, cache_ms);
+        if (auto dump_dir = std::getenv("LUISA_CUDA_CACHE_SOURCE_DIR")) {
+            auto path = std::filesystem::path{dump_dir} / luisa::format("{}.cu", name);
+            std::ofstream out{path};
+            out << source;
+        }
+    }
     const auto write_cache = [&](luisa::span<const std::byte> ptx_data) {
         auto metadata = luisa::format(
             "// METADATA: {}\n\n",
@@ -866,6 +889,10 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
         }
     }
 
+    // LLVM failure must not silently select the legacy shader compiler.
+#ifdef SMARAY_CUDA_LLVM_ONLY
+    LUISA_ASSERT(generate_ptx && !ptx.empty(), "ClightCore CUDA shaders require LLVM code generation.");
+#else
     // compile if not found in cache
     if (ptx.empty()) {
         luisa::filesystem::path src_dump_path;
@@ -886,12 +913,14 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
             write_cache(ptx_data);
         }
     }
+#endif
 
     if (option.compile_only) {// no shader object should be created
         return ShaderCreationInfo::make_invalid();
     }
 
     // create the shader object
+    auto codegen_ms = compile_clock.toc() - cache_ms;
     auto p = with_handle([&]() noexcept -> CUDAShader * {
         if (expected_metadata.kind == CUDAShaderMetadata::Kind::RAY_TRACING) {
             return new_with_allocator<CUDAShaderOptiX>(
@@ -909,6 +938,10 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
     info.handle = reinterpret_cast<uint64_t>(p);
     info.native_handle = p->handle();
     info.block_size = expected_metadata.block_size;
+    if (profile_compile) {
+        LUISA_INFO("CUDA shader preparation: name='{}' cache_hit={} codegen_ms={:.3f} driver_ms={:.3f} total_ms={:.3f}.",
+                   name, cache_hit, codegen_ms, compile_clock.toc() - cache_ms - codegen_ms, compile_clock.toc());
+    }
     return info;
 }
 
@@ -919,10 +952,20 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
     // codegen
     StringScratch scratch;
     luisa::function<luisa::string()> generate_ptx;
+    bool uses_cuda_printf = false;
     auto print_formats = [&] {
 #ifdef LUISA_ENABLE_XIR
 #ifdef LUISA_COMPUTE_ENABLE_LLVM
-        if (LUISA_USE_EXPERIMENTAL_LLVM_CODEGEN) {
+        if (LUISA_USE_EXPERIMENTAL_LLVM_CODEGEN
+#ifndef SMARAY_CUDA_LLVM_ONLY
+            &&
+            !LUISA_USE_EXPERIMENTAL_XIR_CODEGEN &&
+            !kernel.requires_autodiff()
+#endif
+            ) {
+            // LLVM lowers PrintInst to CUDA's device-side vprintf ABI. Do not
+            // expose the legacy LCPrintBuffer binding to this code path.
+            uses_cuda_printf = true;
             generate_ptx = [this, &kernel, &option] {
                 auto xir_module =
                     luisa_cuda_backend_translate_ast_to_xir(
@@ -945,7 +988,7 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
             // stable source hash. LLVM artifacts use a distinct cache suffix.
         }
 #endif
-        if (LUISA_USE_EXPERIMENTAL_XIR_CODEGEN || kernel.requires_autodiff()) {
+        if (!generate_ptx && (LUISA_USE_EXPERIMENTAL_XIR_CODEGEN || kernel.requires_autodiff())) {
             auto xir_module = luisa_cuda_backend_translate_ast_to_xir(kernel, option);
             Clock clk;
             CUDACodegenXIR codegen{scratch, !_cudadevrt_library.empty()};
@@ -1082,7 +1125,7 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
         .requires_trace_any = kernel.propagated_builtin_callables().test(CallOp::RAY_TRACING_TRACE_ANY) ||
                               kernel.propagated_builtin_callables().test(CallOp::RAY_TRACING_TRACE_ANY_MOTION_BLUR),
         .requires_ray_query = kernel.propagated_builtin_callables().uses_ray_query(),
-        .requires_printing = kernel.requires_printing(),
+        .requires_printing = kernel.requires_printing() && !uses_cuda_printf,
         .requires_motion_blur = kernel.requires_motion_blur(),
         .max_register_count = std::clamp(option.max_registers, 0u, 255u),
         .block_size = kernel.block_size(),
@@ -1098,8 +1141,9 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
             std::transform(kernel.arguments().begin(), kernel.arguments().end(), std::back_inserter(usages),
                            [kernel](auto &&arg) noexcept { return kernel.variable_usage(arg.uid()); });
             return usages; }(),
-        .format_types = [&fmt = print_formats] {
+        .format_types = [&fmt = print_formats, uses_cuda_printf] {
             luisa::vector<std::pair<luisa::string, luisa::string>> t;
+            if (uses_cuda_printf) { return t; }
             t.reserve(fmt.size());
             for (auto &&[name, type] : fmt) {
                 t.emplace_back(name, type->description());

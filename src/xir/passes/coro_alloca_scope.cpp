@@ -1318,7 +1318,10 @@ make_guarded_transfer_events(
         auto block_id = worklist[cursor];
         queued[block_id] = 0u;
         auto states = in_states[block_id];
-        for (auto state : states) {
+        // This is already a private snapshot: successors may update the
+        // original input states, but transferring each snapshot element in
+        // place avoids a second copy of its predicate/fact vectors.
+        for (auto &state : states) {
             ++result.guarded_state_evaluation_count;
             // The guarded domain is a forward May partition of paths whose
             // fact component is a Must property. Merging states only
@@ -1617,7 +1620,9 @@ CoroAllocaScopeInfo coro_alloca_scope_pass_run_on_function(
                     proof.failing_read = prefix_proof.failing_read;
                 }
             }
-            if (!proof.succeeded) {
+            if (!proof.succeeded && alloca->type() != nullptr &&
+                alloca->type()->tag() == Type::Tag::ARRAY &&
+                alloca->type()->dimension() != 0u) {
                 phase_begin = profile_begin();
                 // Earlier alloca contractions may move another local's
                 // first defining store. A discriminated counted-array proof
@@ -1625,7 +1630,9 @@ CoroAllocaScopeInfo coro_alloca_scope_pass_run_on_function(
                 // so an instruction-location snapshot created at pass entry
                 // would be stale here. Build the candidate analysis from the
                 // current XIR after all preceding mutations; it is immutable
-                // for the duration of prove().
+                // for the duration of prove(). Only arrays are in this proof's
+                // domain: reject scalar candidates before its whole-function
+                // location/resolver/guard snapshot is constructed.
                 detail::CoroDiscriminatedPrefixAnalysis
                     discriminated_prefixes{definition, graph};
                 auto discriminated_proof =
