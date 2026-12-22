@@ -78,7 +78,13 @@ llvm::Function *CUDACodegenLLVMImpl::_declare_llvm_callable_function(const xir::
                                             func->name().value_or("callable"), _llvm_module.get());
     llvm_func->setCallingConv(llvm::CallingConv::PTX_Device);
     if (!_rt_analysis.uses_ray_tracing && func->find_metadata<xir::NoInlineMD>() != nullptr) {
-        llvm_func->addFnAttr(llvm::Attribute::NoInline);
+        if (_has_unsafe_nvptx_noinline_abi(llvm_func_type)) {
+            LUISA_VERBOSE_WITH_LOCATION(
+                "Dropping NoInline on PTX_Device callable '{}' to avoid LLVM NVPTX vector param/return ISel crash.",
+                llvm_func->getName().str());
+        } else {
+            llvm_func->addFnAttr(llvm::Attribute::NoInline);
+        }
     }
     return llvm_func;
 }

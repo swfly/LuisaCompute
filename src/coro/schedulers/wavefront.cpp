@@ -10,6 +10,15 @@
 #include <thread>
 #ifndef _WIN32
 #include <pthread.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <process.h>
+#include <windows.h>
 #endif
 
 namespace luisa::compute::coro {
@@ -61,13 +70,39 @@ void detail::coro_scheduler_compile_shaders(
     for (auto tid : pthread_workers) { ::pthread_join(tid, nullptr); }
     for (auto &t : fallback_workers) { t.join(); }
 #else
-    luisa::vector<std::jthread> workers;
-    workers.reserve(thread_count - 1u);
+    // Windows executables default to 1 MB stacks, which overflows inside LLVM
+    // SelectionDAG/DAGTypeLegalizer when compiling large coroutine shards.
+    constexpr size_t worker_stack_bytes = 16u * 1024u * 1024u;
+    using WorkFn = decltype(work);
+    struct WinThreadEntry {
+        static unsigned __stdcall run(void *param) {
+            (*static_cast<WorkFn *>(param))();
+            return 0u;
+        }
+    };
+    luisa::vector<HANDLE> win_workers;
+    luisa::vector<std::jthread> fallback_workers;
+    win_workers.reserve(thread_count - 1u);
     for (size_t i = 1u; i < thread_count; ++i) {
-        workers.emplace_back(work);
+        auto raw_handle = ::_beginthreadex(
+            nullptr,
+            static_cast<unsigned>(worker_stack_bytes),
+            &WinThreadEntry::run,
+            &work,
+            STACK_SIZE_PARAM_IS_A_RESERVATION,
+            nullptr);
+        if (raw_handle != 0u) {
+            win_workers.emplace_back(reinterpret_cast<HANDLE>(raw_handle));
+        } else {
+            fallback_workers.emplace_back(work);
+        }
     }
     work();
-    // jthread destruction joins before the caller consumes any shader slot.
+    for (HANDLE h : win_workers) {
+        ::WaitForSingleObject(h, INFINITE);
+        ::CloseHandle(h);
+    }
+    // fallback_workers (std::jthread) join on destruction before returning.
 #endif
 }
 

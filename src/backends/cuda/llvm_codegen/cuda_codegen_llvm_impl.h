@@ -259,9 +259,11 @@ private:
 
 private:
     [[nodiscard]] static const llvm::Target *_get_nvptx_target() noexcept;
+    [[nodiscard]] static bool _has_unsafe_nvptx_noinline_abi(const llvm::FunctionType *func_type) noexcept;
     void _initialize() noexcept;
     using LLVMModulePassManagerCallback = llvm::function_ref<void(llvm::ModulePassManager &)>;
     void _run_optimization_passes(LLVMModulePassManagerCallback callback = {}) noexcept;
+    void _sanitize_ptx_device_calls() noexcept;
     void _unwrap_spill_barriers() noexcept;
     void _dump_module(const luisa::filesystem::path &path) const noexcept;
     [[nodiscard]] luisa::string _generate_ptx() const noexcept;

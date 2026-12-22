@@ -480,6 +480,139 @@ void CUDACodegenLLVMImpl::_run_optimization_passes(LLVMModulePassManagerCallback
     }
 }
 
+namespace {
+
+[[nodiscard]] bool type_triggers_nvptx_param_vec_crash(
+    const llvm::Type *ty, uint32_t &v2f32_count, bool is_return) noexcept {
+    if (ty == nullptr || ty->isVoidTy()) { return false; }
+    if (auto *vec = llvm::dyn_cast<llvm::FixedVectorType>(ty)) {
+        const auto *elem = vec->getElementType();
+        const auto n = vec->getNumElements();
+        if (elem->isFloatTy()) {
+            if (n >= 4u) { return true; }
+            if (n == 2u) {
+                ++v2f32_count;
+                if (v2f32_count >= 2u) { return true; }
+            }
+        }
+        if (is_return && elem->isIntegerTy(8) && n == 2u) {
+            return true;
+        }
+        return false;
+    }
+    if (auto *st = llvm::dyn_cast<llvm::StructType>(ty)) {
+        for (auto *elem : st->elements()) {
+            if (type_triggers_nvptx_param_vec_crash(elem, v2f32_count, is_return)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (auto *arr = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+        const auto count = arr->getNumElements();
+        if (count == 0u) { return false; }
+        uint32_t single_v2f32 = 0u;
+        if (type_triggers_nvptx_param_vec_crash(arr->getElementType(), single_v2f32, is_return)) {
+            return true;
+        }
+        if (single_v2f32 > 0u) {
+            const uint64_t total = static_cast<uint64_t>(v2f32_count) +
+                                   static_cast<uint64_t>(single_v2f32) * count;
+            if (total >= 2u) { return true; }
+            v2f32_count = static_cast<uint32_t>(total);
+        }
+        return false;
+    }
+    return false;
+}
+
+}// namespace
+
+bool CUDACodegenLLVMImpl::_has_unsafe_nvptx_noinline_abi(const llvm::FunctionType *func_type) noexcept {
+    if (func_type == nullptr) { return false; }
+    {
+        uint32_t v2f32_count = 0u;
+        if (type_triggers_nvptx_param_vec_crash(func_type->getReturnType(), v2f32_count, true)) {
+            return true;
+        }
+    }
+    for (auto *param_ty : func_type->params()) {
+        uint32_t v2f32_count = 0u;
+        if (type_triggers_nvptx_param_vec_crash(param_ty, v2f32_count, false)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void CUDACodegenLLVMImpl::_sanitize_ptx_device_calls() noexcept {
+    // LLVM 21 NVPTXDAGToDAGISel::tryStoreParam / tryLoadParam crashes with
+    // 0xC0000005 when VectorizePTXValueVTs lowers <4 x float> or multi-<2 x float>
+    // aggregates through StoreParamV2 / LoadParamV2. Ensure no surviving
+    // PTX_Device function retains an unsafe ABI or slips past secondary inlining.
+    for (unsigned round = 0u; round < 8u; ++round) {
+        llvm::SmallVector<llvm::Function *, 16> dead_funcs;
+        bool need_inline = false;
+        for (auto &f : *_llvm_module) {
+            if (f.isDeclaration() || f.getCallingConv() != llvm::CallingConv::PTX_Device) {
+                continue;
+            }
+            if (f.hasLocalLinkage() && f.use_empty()) {
+                dead_funcs.emplace_back(&f);
+                continue;
+            }
+            const bool had_noinline = f.hasFnAttribute(llvm::Attribute::NoInline);
+            const bool unsafe_abi = _has_unsafe_nvptx_noinline_abi(f.getFunctionType());
+            if (had_noinline && !unsafe_abi) {
+                continue;
+            }
+            size_t call_sites = 0u;
+            bool can_inline = true;
+            for (auto *user : f.users()) {
+                auto *call = llvm::dyn_cast<llvm::CallBase>(user);
+                if (call == nullptr || call->getCalledFunction() != &f || call->getFunction() == &f) {
+                    can_inline = false;
+                    break;
+                }
+                ++call_sites;
+            }
+            if (can_inline && call_sites > 0u) {
+                if (had_noinline && unsafe_abi) {
+                    LUISA_WARNING_WITH_LOCATION(
+                        "Force-inlining PTX_Device callable '{}' to avoid LLVM NVPTX StoreParamV2/LoadParamV2 crash.",
+                        f.getName().str());
+                }
+                f.removeFnAttr(llvm::Attribute::NoInline);
+                f.addFnAttr(llvm::Attribute::AlwaysInline);
+                for (auto *user : f.users()) {
+                    if (auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+                        call->removeFnAttr(llvm::Attribute::NoInline);
+                    }
+                }
+                need_inline = true;
+            }
+        }
+        for (auto *f : dead_funcs) {
+            f->eraseFromParent();
+        }
+        if (!need_inline) { break; }
+        llvm::ModuleAnalysisManager MAM;
+        llvm::ModulePassManager MPM;
+        MPM.addPass(llvm::AlwaysInlinerPass());
+        MPM.run(*_llvm_module, MAM);
+    }
+    llvm::SmallVector<llvm::Function *, 16> final_dead;
+    for (auto &f : *_llvm_module) {
+        if (!f.isDeclaration() && f.getCallingConv() == llvm::CallingConv::PTX_Device &&
+            f.hasLocalLinkage() && f.use_empty()) {
+            final_dead.emplace_back(&f);
+        }
+    }
+    for (auto *f : final_dead) {
+        f->eraseFromParent();
+    }
+}
+
 void CUDACodegenLLVMImpl::_unwrap_spill_barriers() noexcept {
     auto barrier = _llvm_module->getFunction(llvm_spill_barrier_name);
     if (barrier == nullptr) { return; }
@@ -635,6 +768,7 @@ luisa::string CUDACodegenLLVMImpl::generate(const xir::Module &xir_module) noexc
               *_llvm_module, _config, "cuda_llvm_pre_opt");
       }
       _run_optimization_passes();
+      _sanitize_ptx_device_calls();
       _unwrap_spill_barriers();
       verify();
       checkpoint("optimization and verification");
