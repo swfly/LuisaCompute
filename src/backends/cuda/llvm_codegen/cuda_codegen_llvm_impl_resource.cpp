@@ -296,10 +296,10 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_resource_query_inst(IB &b, Function
             static_assert(sizeof(OptixSRTData) == 64);
             auto llvm_motion_srt_ptr = _get_accel_instance_motion_data(b, llvm_accel, llvm_instance_index, llvm_key_index, sizeof(OptixSRTData));
             b.CreateAlignmentAssumption(*_data_layout, llvm_motion_srt_ptr, 16);
-            auto llvm_srt = llvm::PoisonValue::get(_get_llvm_type(inst->type())->reg_type);
+            llvm::Value *llvm_srt = llvm::PoisonValue::get(_get_llvm_type(inst->type())->reg_type);
             auto llvm_f32_type = b.getFloatTy();
 #define LUISA_MAKE_SRT_FIELD_LOAD(field, i0, i1) \
-    b.CreateInsertValue(llvm_srt, b.CreateLoad(llvm_f32_type, b.CreateInBoundsPtrAdd(llvm_motion_srt_ptr, b.getInt64(offsetof(OptixSRTData, field)))), {i0, i1});
+    llvm_srt = b.CreateInsertValue(llvm_srt, b.CreateLoad(llvm_f32_type, b.CreateInBoundsPtrAdd(llvm_motion_srt_ptr, b.getInt64(offsetof(OptixSRTData, field)))), {i0, i1});
             LUISA_MAKE_SRT_FIELD_LOAD(pvx, 0, 0);
             LUISA_MAKE_SRT_FIELD_LOAD(pvy, 0, 1);
             LUISA_MAKE_SRT_FIELD_LOAD(pvz, 0, 2);
