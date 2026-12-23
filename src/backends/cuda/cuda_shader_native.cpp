@@ -272,6 +272,74 @@ CUDAShaderNative::CUDAShaderNative(CUDADevice *device, luisa::vector<std::byte> 
         auto requires_devrt = requires_device_runtime(
             luisa::string_view{static_cast<const char *>(ptx), ptx_size});
         if (!requires_devrt) {
+            // Cache compiled cubin on disk for large PTX modules (>= 256 KiB) so
+            // warm runs load the native SASS binary directly instead of relying on
+            // the driver's small bounded ComputeCache and re-running ptxas.
+            constexpr size_t kCubinCacheMinPtxBytes = 256u << 10u;
+            auto plain_cubin_cache_name = [&]() -> luisa::string {
+                if (!enable_cache || device->io() == nullptr || ptx_size < kCubinCacheMinPtxBytes) { return {}; }
+                static constexpr auto cache_tag = luisa::string_view{"luisa-cuda-plain-cubin-v1"};
+                auto ptx_hash = luisa::hash64(ptx, ptx_size, luisa::hash64_default_seed);
+                auto cc = static_cast<uint64_t>(device->handle().compute_capability());
+                auto drv = static_cast<uint64_t>(device->handle().driver_version());
+                auto key = luisa::hash_combine({
+                    luisa::hash_value(cache_tag),
+                    ptx_hash,
+                    static_cast<uint64_t>(metadata.max_register_count),
+                    cc,
+                    drv,
+                });
+                return luisa::format("cubin_plain_{:016x}.sm{}.drv{}.bin", key, cc, drv);
+            }();
+            if (!plain_cubin_cache_name.empty()) {
+                if (auto stream = device->io()->read_shader_cache(plain_cubin_cache_name);
+                    stream != nullptr && stream->length() > 0u) {
+                    luisa::vector<std::byte> cached_cubin(stream->length());
+                    stream->read(cached_cubin);
+                    if (cuModuleLoadData(&_module, cached_cubin.data()) == CUDA_SUCCESS) {
+                        _module_image = std::move(cached_cubin);
+                        LUISA_CHECK_CUDA(cuModuleGetFunction(&_function, _module, entry));
+                        return CUDA_SUCCESS;
+                    }
+                    LUISA_WARNING_WITH_LOCATION(
+                        "Cached plain CUDA cubin '{}' failed to load; recompiling PTX.",
+                        plain_cubin_cache_name);
+                }
+                CUlinkState link_state{};
+                CUresult link_ret = CUDA_SUCCESS;
+                if (metadata.max_register_count != 0u) {
+                    CUjit_option opts[1] = {CU_JIT_MAX_REGISTERS};
+                    void *vals[1] = {reinterpret_cast<void *>(static_cast<uintptr_t>(
+                        std::clamp(metadata.max_register_count, 0u, 255u)))};
+                    link_ret = cuLinkCreate(1u, opts, vals, &link_state);
+                } else {
+                    link_ret = cuLinkCreate(0u, nullptr, nullptr, &link_state);
+                }
+                if (link_ret == CUDA_SUCCESS) {
+                    link_ret = cuLinkAddData(link_state, CU_JIT_INPUT_PTX,
+                                             const_cast<void *>(ptx), ptx_size,
+                                             "my_kernel.ptx", 0u, nullptr, nullptr);
+                    void *cubin = nullptr;
+                    size_t cubin_size = 0u;
+                    if (link_ret == CUDA_SUCCESS) {
+                        link_ret = cuLinkComplete(link_state, &cubin, &cubin_size);
+                    }
+                    if (link_ret == CUDA_SUCCESS && cubin != nullptr && cubin_size > 0u) {
+                        link_ret = cuModuleLoadData(&_module, cubin);
+                        if (link_ret == CUDA_SUCCESS) {
+                            auto image = static_cast<const std::byte *>(cubin);
+                            _module_image.assign(image, image + cubin_size);
+                            LUISA_CHECK_CUDA(cuModuleGetFunction(&_function, _module, entry));
+                            static_cast<void>(device->io()->write_shader_cache(
+                                plain_cubin_cache_name,
+                                luisa::span<const std::byte>{_module_image.data(), _module_image.size()}));
+                            LUISA_CHECK_CUDA(cuLinkDestroy(link_state));
+                            return CUDA_SUCCESS;
+                        }
+                    }
+                    LUISA_CHECK_CUDA(cuLinkDestroy(link_state));
+                }
+            }
             if (auto ret = load_module_ptx(ptx); ret != CUDA_SUCCESS) { return ret; }
             LUISA_CHECK_CUDA(cuModuleGetFunction(&_function, _module, entry));
             return CUDA_SUCCESS;

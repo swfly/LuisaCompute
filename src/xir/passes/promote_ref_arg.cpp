@@ -9,6 +9,7 @@
 #include <luisa/xir/passes/promote_ref_arg.h>
 #include <luisa/xir/passes/pass_pipeline.h>
 #include <luisa/xir/metadata/comment.h>
+#include <luisa/xir/metadata/no_inline.h>
 #include <luisa/xir/metadata/signature_constraint.h>
 
 #include "helpers.h"
@@ -28,6 +29,8 @@ namespace detail {
     if (f->use_list().empty()) { return false; }
     // if the function has a signature constraint, we cannot modify its signature
     if (f->find_metadata<SignatureConstraintMD>() != nullptr) { return false; }
+    // preserve explicit NoInline callable ABIs (e.g. pointer-passed structs for PTX_Device)
+    if (f->find_metadata<NoInlineMD>() != nullptr) { return false; }
     // otherwise, we check if all users of the callable are CallInst (non-call instructions
     // such as RayQueryPipelineInst may not allow changes to callee functions' signatures)
     for (auto &&use : f->use_list()) {
